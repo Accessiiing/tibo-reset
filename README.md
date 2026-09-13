@@ -1,0 +1,245 @@
+# Tibo Reset Radar''
+
+监控 X 上 [@thsottiaux](https://x.com/thsottiaux) 的推文，**新推文正文出现 `reset` 就立刻提醒你**。
+
+零第三方依赖（只用 Python 标准库），不需要 X 账号、不需要 Cookie、不需要 X API。
+
+---
+
+## 它已经解决了哪些坑
+
+| 坑                                  | 处理方式                                       |
+| ---------------------------------- | ------------------------------------------ |
+| 历史推文里有大量含 `reset` 的内容（实测 **19 条**） | 首次运行只建基线，**不推送历史**，避免开场被轰炸                 |
+| 同一条推文反复提醒                          | 按推文 ID 去重，一条永远只提醒一次                        |
+| 转推/引用别人的含 reset 内容导致误报             | 默认只匹配 Tibo 自己写的正文（`MATCH_IN_QUOTED=False`） |
+| RSS 源悄悄挂掉，你在不知情中漏掉通知               | 连续 3 次抓取失败 → 主动推送「监控源异常」                   |
+| ntfy 的 HTTP header 不支持中文           | 自动走 RFC 2047 base64 编码                     |
+
+---
+
+## 一、本地跑起来
+
+```bash
+python tibo_reset_watch.py            # 检查一次
+python tibo_reset_watch.py --dry-run  # 只看会匹配到什么，不推送
+python tibo_reset_watch.py --test-notify  # 发一条测试通知，验证通道
+python tibo_reset_watch.py --reset    # 清空去重状态重新来
+```
+
+第一次跑会输出 `RESULT:BASELINE_OK`，之后才会真正推送。
+
+返回码：`0` 无新推文 / `1` 命中 reset / `2` 抓取失败 / `3` 脚本异常。
+
+---
+
+## 二、选推送渠道（电脑关机也能收到）
+
+**关键前提**：电脑关机时，检测逻辑必须跑在云端。本地脚本和 Windows 计划任务在这一步全部出局，  
+只有 GitHub Actions（第三节 B）能做到。所以推送渠道也必须选一个**手机能独立收到**的。
+
+### 渠道对比
+
+| 渠道           | 到达设备          | 国内可用性  | 配置成本           | 备注                                |
+| ------------ | ------------- | ------ | -------------- | --------------------------------- |
+| **Server酱**  | 微信服务号         | 高      | 低（微信扫码）        | 国内首选                              |
+| **PushPlus** | 微信公众号         | 高      | 低（微信扫码）        | Server酱 的平替                       |
+| **Bark**     | iPhone        | 高      | 低（装 App 拿 key） | iOS 首选                            |
+| **邮件**       | 任意邮箱          | 高      | 中（需开 SMTP）     | 最好的兜底                             |
+| Telegram     | 手机            | 需代理    | 中              | 海外可用                              |
+| ntfy         | Android / iOS | **偏低** | 低              | Android 依赖 Google FCM，国内 ROM 常收不到 |
+
+> 建议：主渠道用 **Server酱或 PushPlus（微信）**，再配一个**邮件**做兜底。两个都填，互为备份。
+
+### 怎么填
+
+脚本顶部（或云端用 GitHub Secrets）填对应变量，**填了哪个就启用哪个，可以同时开多个**：
+
+```python
+SERVERCHAN_KEY = ""   # https://sct.ftqq.com/ 微信扫码登录后复制 SendKey（SCT 开头）
+PUSHPLUS_TOKEN = ""   # https://www.pushplus.plus/ 微信扫码登录后复制 token
+BARK_KEY       = ""   # iPhone 装 Bark App，App 首页显示的那串 key
+
+SMTP_HOST = "smtp.qq.com"   # QQ 邮箱示例；Gmail 用 smtp.gmail.com
+SMTP_PORT = 465
+SMTP_USER = "xxx@qq.com"
+SMTP_PASS = "授权码"        # 注意是 SMTP 授权码，不是邮箱登录密码
+MAIL_TO   = "xxx@qq.com"
+
+NTFY_TOPIC = "tibo-reset-demo"   # 默认已启用，手机装 ntfy 订阅同名 topic
+```
+
+配好后验证：
+
+```bash
+python tibo_reset_watch.py --test-notify
+```
+
+输出会逐行列明每个渠道是否成功，例如 `推送完成：2/2 个渠道成功`。
+
+> ntfy 的 topic 名相当于密码，公共服务器上别用 `tibo-reset` 这种容易撞的名字。
+
+### QQ 邮箱 SMTP：怎么拿那一串授权码
+
+1. 浏览器打开 [mail.qq.com](https://mail.qq.com) 登录
+2. 顶部「**设置**」→「**账号与安全**」
+3. 找到 **POP3/IMAP/SMTP/Exchange/CardDAV服务** 那一栏，点「**开启**」
+4. 按提示用**绑定的手机号**把指定内容发短信到指定号码，然后点「**我已发送**」
+5. 页面弹出 **16 位授权码** —— **只显示一次**，立刻复制保存
+6. 以后可在「设置 → 账号与安全 → 设备管理 → 授权码管理」里停用或重置
+
+填进脚本的值：
+
+| 参数 | 填什么 |
+|---|---|
+| `SMTP_HOST` | `smtp.qq.com`（脚本已默认填好） |
+| `SMTP_PORT` | `465`（SSL，脚本已默认填好） |
+| `SMTP_USER` | 完整 QQ 邮箱地址，如 `123456@qq.com` |
+| `SMTP_PASS` | 上面那串 **16 位授权码**，**不是 QQ 密码** |
+| `MAIL_TO` | 留空即可，默认发给自己 |
+
+> 改 QQ 密码会让所有授权码**立即失效**，届时需要重新生成并更新。
+
+### 让邮件也能即时到达
+
+邮件最大短板是不够即时。QQ 邮箱自带「**微信提醒**」：在 QQ 邮箱网页版设置里找到它并扫码绑定，
+新邮件会**直接推送到微信**。这样既保住邮件的可靠性，又拿到接近 App 推送的速度，不用额外装软件。
+
+### 先试再写进文件
+
+建议先临时验证，**避免授权码明文落盘**：
+
+```bash
+# Git Bash
+SMTP_USER="123456@qq.com" SMTP_PASS="你的16位授权码" python tibo_reset_watch.py --test-notify
+```
+
+```powershell
+# PowerShell
+$env:SMTP_USER="123456@qq.com"; $env:SMTP_PASS="你的16位授权码"; python tibo_reset_watch.py --test-notify
+```
+
+看到 `邮件 -> 已发送`、邮箱里躺着一封标题带「**[测试]**」的通知邮件后，说明通道打通了。
+
+想让本机长期免输入，把它们存成**用户环境变量**（**别写进脚本**——脚本是要跟着仓库上传的）：
+
+```powershell
+# PowerShell：永久生效，重开终端后直接 python tibo_reset_watch.py 即可
+setx SMTP_USER "123456@qq.com"
+setx SMTP_PASS "你的16位授权码"
+```
+
+撤销：Windows「系统属性 → 环境变量」里删掉这两项，或 `[Environment]::SetEnvironmentVariable("SMTP_PASS","","User")`。
+
+> 环境变量存在注册表、仅当前用户可见；写进脚本一旦误传公开仓库就是直接泄露。
+
+想临时关闭某个渠道，用环境变量即可：`ENABLE_NTFY=0`、`ENABLE_TOAST=0`。
+
+> ⚠️ 部署到 GitHub Actions 时注意：runner 在美国，**直连 smtp.qq.com 有可能被风控拒绝**。
+> 一旦云端发不出去（日志显示 `邮件 -> 失败`），就把主渠道换成微信（Server酱 / PushPlus），
+> 邮件只留作本机兜底。
+
+---
+
+## 三、让它自动运行
+
+三种方式，**推荐同时用本地 + 云端**（都有去重，不会重复推送）：
+
+### A. Windows 计划任务（本地，每 5 分钟，关机即停）
+
+以管理员身份在 PowerShell 里执行（路径按实际调整）：
+
+```powershell
+$py   = "C:\Users\user\.workbuddy\binaries\python\versions\3.13.12\python.exe"
+$dir  = "C:\Users\user\tibo-reset-radar"
+$task = "TiboResetRadar"
+
+$action  = New-ScheduledTaskAction -Execute $py -Argument "tibo_reset_watch.py" -WorkingDirectory $dir
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -DontStopIfGoingOnBatteries -AllowStartIfOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+
+Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Force
+```
+
+删除：`Unregister-ScheduledTask -TaskName TiboResetRadar -Confirm:$false`
+
+### B. GitHub Actions（云端 24/7，每 10 分钟）★ 唯一能在关机时工作的方案
+
+检测完全在云端跑，推送直达手机，电脑关不关机无所谓。
+
+`repo/` 目录已经是**可直接上传的完整仓库结构**：
+
+```
+repo/
+├── .github/workflows/watch.yml   # 云端定时任务（注意 .github 是隐藏目录）
+├── tibo_reset_watch.py
+├── state.json                    # 已带 90 条基线，防止首次运行把 19 条历史 reset 推文全推一遍
+└── README.md
+```
+
+步骤：
+
+1. GitHub 新建 **私有**仓库（选 Private：`state.json` 与推送密钥都敏感）
+2. 把 `repo/` 里的文件按原结构全部上传
+3. `Settings → Secrets and variables → Actions → New repository secret`。
+
+   **如果主渠道用 QQ 邮箱，只需要加这两个**：
+
+   | Name | Secret |
+   |---|---|
+   | `SMTP_USER` | 完整邮箱地址，如 `123456@qq.com` |
+   | `SMTP_PASS` | 那串 16 位授权码 |
+
+   `SMTP_HOST` / `SMTP_PORT` 脚本已默认 `smtp.qq.com` : `465`，不必加。
+
+   要再叠加别的渠道才额外加：`SERVERCHAN_KEY`、`PUSHPLUS_TOKEN`、`BARK_KEY`、
+   `NTFY_TOPIC`、`TG_BOT_TOKEN` + `TG_CHAT_ID`、`MAIL_TO`。
+   未配置的渠道会自动跳过，不用留空占位。
+
+   > Secrets 是加密存储的，日志里也不会打印，远比写进代码安全。
+
+4. `Actions` 页 → 手动 `Run workflow` 一次，确认日志出现 `RESULT:BASELINE_OK` 或 `RESULT:NO_NEW`
+5. 想确认推送通道真的能收到，本地执行 `python tibo_reset_watch.py --test-notify`
+
+> 注意：GitHub 会**禁用 60 天无活动的仓库的定时任务**。每隔一两个月手动点一次 Run workflow，  
+> 或让本地计划任务（方式 A）保持双保险——两边都有去重，不会重复推送。
+
+### C. WorkBuddy 定时自动化（每小时）
+
+适合希望提醒直接出现在 WorkBuddy 会话里的情况。粒度最粗（1 小时）。
+
+---
+
+## 四、可调的配置（脚本顶部）
+
+```python
+KEYWORD = "reset"           # 检测词，改成别的也行
+MATCH_IN_QUOTED = False     # True = 连引用/转推内容也算
+NTFY_TOPIC = "..."          # 手机推送 topic
+ENABLE_TOAST = True         # Windows 桌面弹窗
+FAIL_THRESHOLD = 3          # 连续失败几次后告警
+RSS_SOURCES = [...]         # 数据源，可加备用源
+```
+
+---
+
+## 五、数据源说明
+
+主源：`https://fxtwitter.com/thsottiaux/feed.xml`（免费、免登录、延迟低）
+
+已实测的备用源（rsshub.app / nitter.net / nitter.poast.org / xcancel）**在本机网络环境下均不可达**，  
+所以当前脚本是单源 + 失败告警。如果你换了网络环境，可以把能通的源加进 `RSS_SOURCES`，  
+脚本会按顺序探测，取第一个成功的。
+
+---
+
+## 六、文件说明
+
+```
+tibo-reset-radar/
+├── tibo_reset_watch.py      # 主脚本
+├── state.json               # 去重状态（自动生成，别手动改）
+├── watch.log                # 运行日志
+├── github_actions/watch.yml # 云端版本
+└── README.md
+```

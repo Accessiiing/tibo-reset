@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Tibo Reset Radar
+================
+监控 @thsottiaux 的 X 推文，只要新推文正文里出现 "reset" 就立刻提醒。
+
+设计要点：
+  1. 零第三方依赖，只用 Python 标准库，任何 Python 3.8+ 都能跑。
+  2. 去重：靠推文 ID 记录已处理过的推文，同一条永远不会提醒第二次。
+  3. 基线：第一次运行只记录当前时间线，不推送历史推文（避免被历史含 reset 的推文轰炸）。
+  4. 引用过滤：默认只匹配 Tibo 自己写的正文，不匹配他引用/转推的内容，避免误报。
+  5. 失败告警：连续多次抓不到源，会主动推送"监控源异常"，防止静默失效。
+
+用法：
+  python tibo_reset_watch.py            # 正常运行（检查并推送）
+  python tibo_reset_watch.py --dry-run  # 只看会匹配到什么，不推送、不写状态
+  python tibo_reset_watch.py --reset    # 清空状态，重新建立基线
+  python tibo_reset_watch.py --test-notify  # 发一条测试通知，验证推送通道
+"""
+
+import sys
+import os
+import re
+import ssl
+import json
+import time
+import html
+import base64
+import argparse
+import subprocess
+import urllib.request
+import urllib.error
+import urllib.parse
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+
+# ----------------------------------------------------------------------------
+# 配置区：改这里就够了
+# ----------------------------------------------------------------------------
+
+RSS_SOURCES = [
+    "https://fxtwitter.com/thsottiaux/feed.xml",
+]
+
+HANDLE = "thsottiaux"          # 要监控的 X 账号
+KEYWORD = "reset"              # 检测词（不区分大小写，子串匹配）
+MATCH_IN_QUOTED = False        # True = 连他引用/转推的内容也算；False = 只看他自己写的正文
+
+# ----------------------------------------------------------------------------
+# 推送渠道：填了哪个就用哪个，可以同时开多个（互为备份）
+# 云端部署时用环境变量 / GitHub Secrets 覆盖，密钥不要硬编码进公开仓库
+# ----------------------------------------------------------------------------
+
+def _env(name, default=""):
+    return os.environ.get(name, default)
+
+# 渠道 1：ntfy —— 全球通用、免费免注册。
+#   注意：Android 端依赖 Google FCM，国内 ROM 大概率收不到；iOS 走 APNs 相对可靠。
+ENABLE_NTFY = _env("ENABLE_NTFY", "1") != "0"
+NTFY_SERVER = _env("NTFY_SERVER", "https://ntfy.sh")
+NTFY_TOPIC = _env("NTFY_TOPIC", "tibo-reset-demo")
+
+# 渠道 2：Server酱 Turbo —— 微信服务号推送，国内稳定推荐
+#   拿到 SendKey：https://sct.ftqq.com/ 微信扫码登录即可
+SERVERCHAN_KEY = _env("SERVERCHAN_KEY", "")
+
+# 渠道 3：PushPlus —— 微信公众号推送，国内稳定推荐（Server酱 的替代）
+#   拿到 token：https://www.pushplus.plus/ 微信扫码登录
+PUSHPLUS_TOKEN = _env("PUSHPLUS_TOKEN", "")
+
+# 渠道 4：Bark —— iOS 专用，推送及时
+#   iOS 装 Bark App，App 里显示的那串 key 填这里
+BARK_KEY = _env("BARK_KEY", "")
+BARK_SERVER = _env("BARK_SERVER", "https://api.day.app")
+
+# 渠道 5：邮件 —— 通用兜底，任何邮箱都能收。QQ 邮箱默认已配好服务器和端口，
+#   只需填 SMTP_USER（完整邮箱地址）和 SMTP_PASS（16 位授权码，不是 QQ 密码）。
+#   MAIL_TO 留空则默认发给自己。
+#   授权码获取：QQ 邮箱网页版 → 设置 → 账号 → 开启「IMAP/SMTP服务」→ 短信验证
+SMTP_HOST = _env("SMTP_HOST", "smtp.qq.com")
+SMTP_PORT = int(_env("SMTP_PORT", "465") or 465)
+SMTP_USER = _env("SMTP_USER", "")
+SMTP_PASS = _env("SMTP_PASS", "")
+MAIL_TO = _env("MAIL_TO", "")
+
+# 渠道 6：Telegram Bot —— 海外可用，国内需代理
+TG_BOT_TOKEN = _env("TG_BOT_TOKEN", "")
+TG_CHAT_ID = _env("TG_CHAT_ID", "")
+
+# Windows 桌面通知（本机弹窗；失败会自动跳过，不影响主流程）
+ENABLE_TOAST = _env("ENABLE_TOAST", "1") != "0"
+
+# 连续失败多少次后推送"监控源异常"
+FAIL_THRESHOLD = 3
+
+NETWORK_TIMEOUT = 20           # 单次请求超时（秒）
+MAX_SEEN = 500                 # 最多记住多少条已处理推文 ID
+
+# ----------------------------------------------------------------------------
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE_DIR, "state.json")
+LOG_FILE = os.path.join(BASE_DIR, "watch.log")
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+
+def log(msg):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = "[%s] %s" % (ts, msg)
+    print(line)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------
+# 抓取与解析
+# ----------------------------------------------------------------------------
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    ctx = ssl.create_default_context()
+    with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT, context=ctx) as resp:
+        raw = resp.read()
+    if not raw or len(raw) < 200:
+        raise ValueError("响应内容过短，疑似空 feed (%d bytes)" % len(raw))
+    return raw
+
+
+def strip_html(text):
+    text = re.sub(r"<br\s*/?>", " ", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_tweet_id(link):
+    m = re.search(r"/status/(\d+)", link or "")
+    return m.group(1) if m else None
+
+
+def parse_feed(raw):
+    root = ET.fromstring(raw)
+    items = []
+    for it in root.iter("item"):
+        def field(tag):
+            el = it.find(tag)
+            return (el.text or "").strip() if el is not None and el.text else ""
+
+        link = field("link")
+        title = strip_html(field("title"))
+        desc_raw = field("description")
+
+        # 正文优先：只取被引用内容(blockquote)之前的部分，避免转推他人内容造成误报
+        if MATCH_IN_QUOTED:
+            body_src = desc_raw
+        else:
+            body_src = desc_raw.split("<blockquote>")[0]
+        body = strip_html(body_src)
+
+        tid = extract_tweet_id(link) or link
+        if not tid:
+            continue
+        items.append({
+            "id": tid,
+            "title": title,
+            "body": body or title,
+            "link": link,
+            "pub": field("pubDate"),
+        })
+    return items
+
+
+def matches(item):
+    hay = ("%s %s" % (item["title"], item["body"])).lower()
+    return KEYWORD.lower() in hay
+
+
+# ----------------------------------------------------------------------------
+# 状态（去重）
+# ----------------------------------------------------------------------------
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return None
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+# ----------------------------------------------------------------------------
+# 通知渠道
+# ----------------------------------------------------------------------------
+
+def _hdr(value):
+    """HTTP header 必须是 latin-1 可表示的；含中文时用 RFC 2047 base64 编码，ntfy 支持解析。"""
+    try:
+        value.encode("latin-1")
+        return value
+    except UnicodeEncodeError:
+        return "=?utf-8?B?%s?=" % base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+
+def notify_ntfy(title, body, link):
+    if not (ENABLE_NTFY and NTFY_TOPIC):
+        return False, "ntfy 未启用"
+    try:
+        url = "%s/%s" % (NTFY_SERVER.rstrip("/"), NTFY_TOPIC)
+        data = body.encode("utf-8")
+        headers = {
+            "Title": _hdr(title),
+            "Priority": "high",
+            "Tags": "rotating_light",
+            "Content-Type": "text/plain; charset=utf-8",
+        }
+        if link:
+            headers["Click"] = _hdr(link)
+            headers["Actions"] = _hdr("view, 打开原推文, %s" % link)
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as r:
+            r.read()
+        return True, "ntfy 已推送"
+    except Exception as e:
+        return False, "ntfy 失败: %s" % e
+
+
+def notify_toast(title, body):
+    if not ENABLE_TOAST or sys.platform != "win32":
+        return False, "toast 未启用/非 Windows"
+    ps = r"""
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$texts = $xml.GetElementsByTagName('text')
+$texts.Item(0).AppendChild($xml.CreateTextNode($env:TOAST_T)) | Out-Null
+$texts.Item(1).AppendChild($xml.CreateTextNode($env:TOAST_B)) | Out-Null
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Tibo Reset Radar').Show($toast)
+"""
+    env = dict(os.environ)
+    env["TOAST_T"] = title[:120]
+    env["TOAST_B"] = body[:200]
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+            env=env, capture_output=True, timeout=30,
+        )
+        if r.returncode == 0:
+            return True, "桌面通知已弹出"
+        return False, "toast 失败: %s" % (r.stderr.decode("utf-8", "ignore")[:120])
+    except Exception as e:
+        return False, "toast 异常: %s" % e
+
+
+def _post_json(url, payload, headers=None):
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    h = {"Content-Type": "application/json; charset=utf-8"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, headers=h, method="POST")
+    with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
+def notify_serverchan(title, body, link):
+    """Server酱 Turbo：微信服务号推送"""
+    try:
+        desp = body + ("\n\n[打开原推文](%s)" % link if link else "")
+        data = urllib.parse.urlencode({"title": title[:32], "desp": desp}).encode("utf-8")
+        url = "https://sctapi.ftqq.com/%s.send" % SERVERCHAN_KEY
+        req = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as r:
+            r.read()
+        return True, "已推送"
+    except Exception as e:
+        return False, "失败: %s" % e
+
+
+def notify_pushplus(title, body, link):
+    """PushPlus：微信公众号推送"""
+    try:
+        content = body.replace("\n", "<br>")
+        if link:
+            content += '<br><br><a href="%s">打开原推文</a>' % link
+        _post_json("https://www.pushplus.plus/send", {
+            "token": PUSHPLUS_TOKEN, "title": title,
+            "content": content, "template": "html",
+        })
+        return True, "已推送"
+    except Exception as e:
+        return False, "失败: %s" % e
+
+
+def notify_bark(title, body, link):
+    """Bark：iOS 推送"""
+    try:
+        payload = {"title": title, "body": body, "group": "TiboReset", "level": "timeSensitive"}
+        if link:
+            payload["url"] = link
+        _post_json("%s/%s" % (BARK_SERVER.rstrip("/"), BARK_KEY), payload)
+        return True, "已推送"
+    except Exception as e:
+        return False, "失败: %s" % e
+
+
+def notify_mail(title, body, link):
+    """邮件：通用兜底渠道"""
+    try:
+        import smtplib
+        from email.mime.text import MIMEText
+        from email.utils import formatdate
+
+        recipient = MAIL_TO or SMTP_USER
+        text = body + ("\n\n" + link if link else "")
+        msg = MIMEText(text, "plain", "utf-8")
+        msg["Subject"] = title
+        msg["From"] = SMTP_USER
+        msg["To"] = recipient
+        msg["Date"] = formatdate(localtime=True)
+
+        if SMTP_PORT == 465:
+            srv = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=NETWORK_TIMEOUT)
+        else:
+            srv = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=NETWORK_TIMEOUT)
+            srv.starttls()
+        try:
+            srv.login(SMTP_USER, SMTP_PASS)
+            srv.sendmail(SMTP_USER, [recipient], msg.as_string())
+        finally:
+            try:
+                srv.quit()
+            except Exception:
+                pass
+        return True, "已发送"
+    except Exception as e:
+        return False, "失败: %s" % e
+
+
+def notify_telegram(title, body, link):
+    """Telegram Bot"""
+    try:
+        text = "%s\n\n%s" % (title, body)
+        if link:
+            text += "\n\n%s" % link
+        data = urllib.parse.urlencode({
+            "chat_id": TG_CHAT_ID, "text": text,
+            "disable_web_page_preview": "false",
+        }).encode("utf-8")
+        url = "https://api.telegram.org/bot%s/sendMessage" % TG_BOT_TOKEN
+        req = urllib.request.Request(url, data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as r:
+            r.read()
+        return True, "已推送"
+    except Exception as e:
+        return False, "失败: %s" % e
+
+
+def _dispatch(title, body, link):
+    """向所有已启用的渠道推送，返回 [(渠道名, 成功?, 说明), ...]"""
+    out = []
+    if ENABLE_NTFY and NTFY_TOPIC:
+        out.append(("ntfy",) + notify_ntfy(title, body, link))
+    if SERVERCHAN_KEY:
+        out.append(("Server酱",) + notify_serverchan(title, body, link))
+    if PUSHPLUS_TOKEN:
+        out.append(("PushPlus",) + notify_pushplus(title, body, link))
+    if BARK_KEY:
+        out.append(("Bark",) + notify_bark(title, body, link))
+    if SMTP_HOST and SMTP_USER and SMTP_PASS:
+        out.append(("邮件",) + notify_mail(title, body, link))
+    if TG_BOT_TOKEN and TG_CHAT_ID:
+        out.append(("Telegram",) + notify_telegram(title, body, link))
+    if ENABLE_TOAST and sys.platform == "win32":
+        out.append(("桌面通知",) + notify_toast(title, body))
+    return out
+
+
+def alert(item=None, source_down=False, test=False):
+    """统一的告警出口：控制台 + 所有已启用的推送渠道"""
+    prefix = "[测试] " if test else ""
+    if source_down:
+        title = prefix + "Tibo 监控源异常"
+        body = "已连续 %d 次抓不到 RSS，监控可能已失效，请检查网络或源地址。" % FAIL_THRESHOLD
+        link = "https://x.com/%s" % HANDLE
+    else:
+        text = item["body"] or item["title"]
+        title = prefix + "Tibo 提到 reset"
+        body = (text[:300] + ("..." if len(text) > 300 else "")) + "\n" + (item["pub"] or "")
+        link = item["link"]
+
+    print("\n" + "=" * 62)
+    print(">>> %s" % title)
+    print(body)
+    if link:
+        print("链接: %s" % link)
+    print("=" * 62 + "\n")
+
+    results = _dispatch(title, body, link)
+    if not results:
+        log("警告：没有任何推送渠道被启用，本次告警只输出到了日志")
+    for name, ok, msg in results:
+        log("  [%s] %s -> %s" % ("OK" if ok else "!!", name, msg))
+    ok_count = sum(1 for _, ok, _ in results if ok)
+    log("推送完成：%d/%d 个渠道成功" % (ok_count, len(results)))
+    return ok_count > 0
+
+
+# ----------------------------------------------------------------------------
+# 主流程
+# ----------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="只显示匹配结果，不推送也不写状态")
+    ap.add_argument("--reset", action="store_true", help="清空去重状态，重新建立基线")
+    ap.add_argument("--test-notify", action="store_true", help="发送一条测试通知")
+    args = ap.parse_args()
+
+    if args.test_notify:
+        alert({"id": "test", "title": "测试", "body": "这是一条来自 Tibo Reset Radar 的测试通知，收到说明推送通道正常。",
+               "link": "https://x.com/%s" % HANDLE, "pub": ""}, test=True)
+        return 0
+
+    if args.reset and os.path.exists(STATE_FILE):
+        os.remove(STATE_FILE)
+        log("已清空状态文件，下次运行将重建基线")
+
+    state = load_state()
+    first_run = state is None
+    if first_run:
+        state = {"seen": [], "fail_streak": 0, "last_success": None, "created": time.time()}
+
+    seen = set(state.get("seen", []))
+
+    # 依次尝试各个源，取第一个成功的
+    items = None
+    last_err = ""
+    for url in RSS_SOURCES:
+        try:
+            raw = fetch(url)
+            items = parse_feed(raw)
+            log("抓取成功: %s (%d 条)" % (url, len(items)))
+            last_err = ""
+            break
+        except Exception as e:
+            last_err = "%s -> %s" % (url, e)
+            log("抓取失败: %s" % last_err)
+
+    if items is None:
+        state["fail_streak"] = state.get("fail_streak", 0) + 1
+        log("全部源失败 (连续 %d 次): %s" % (state["fail_streak"], last_err))
+        if not args.dry_run:
+            save_state(state)
+            if state["fail_streak"] >= FAIL_THRESHOLD:
+                alert(source_down=True)
+        print("RESULT:FETCH_FAILED streak=%d" % state["fail_streak"])
+        return 2
+
+    state["fail_streak"] = 0
+    state["last_success"] = datetime.now(timezone.utc).isoformat()
+
+    # 首次运行：建立基线，不推送
+    if first_run:
+        ids = [it["id"] for it in items]
+        state["seen"] = ids[:MAX_SEEN]
+        if not args.dry_run:
+            save_state(state)
+        hit_hist = sum(1 for it in items if matches(it))
+        log("首次运行，已建立基线：记录 %d 条已知推文（其中 %d 条历史推文含 '%s'，不会被推送）"
+            % (len(ids), hit_hist, KEYWORD))
+        print("RESULT:BASELINE_OK items=%d historical_hits=%d" % (len(ids), hit_hist))
+        return 0
+
+    # 正常检查：只看新推文
+    new_items = [it for it in items if it["id"] not in seen]
+    hits = [it for it in new_items if matches(it)]
+
+    if not new_items:
+        log("无新推文（时间线最新 %d 条均已处理）" % len(items))
+        print("RESULT:NO_NEW")
+        return 0
+
+    log("发现 %d 条新推文，其中 %d 条命中 '%s'" % (len(new_items), len(hits), KEYWORD))
+
+    if args.dry_run:
+        for it in new_items:
+            flag = "[命中]" if matches(it) else "[  --]"
+            print("%s %s | %s" % (flag, it["id"], (it["body"] or it["title"])[:120]))
+        print("RESULT:DRY_RUN new=%d hits=%d" % (len(new_items), len(hits)))
+        return 0
+
+    for it in hits:
+        alert(item=it)
+
+    # 更新已处理集合（命中和未命中的都记，避免下次重复判断）
+    for it in new_items:
+        seen.add(it["id"])
+    state["seen"] = list(seen)[-MAX_SEEN:]
+    save_state(state)
+
+    if hits:
+        print("RESULT:HIT count=%d" % len(hits))
+        return 1
+    print("RESULT:NO_HIT new=%d" % len(new_items))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        log("未捕获异常: %s" % e)
+        print("RESULT:ERROR %s" % e)
+        sys.exit(3)

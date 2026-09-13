@@ -1,0 +1,76 @@
+name: Tibo Reset Radar
+
+# 云端 24/7 监控 @thsottiaux 的推文，出现 "reset" 就推送到手机。
+# 电脑关机、断网都不影响。
+
+on:
+  schedule:
+    # UTC 时间，每 10 分钟一次。github actions 的 cron 不保证精确，可能有几分钟延迟。
+    - cron: "*/10 * * * *"
+  workflow_dispatch:      # 允许在 GitHub 网页上手动点一下立即检查
+  push:
+    paths:
+      - "state.json"      # 状态回写触发的运行会被跳过，避免无限循环
+
+permissions:
+  contents: write         # 需要把去重状态写回仓库
+
+concurrency:
+  group: tibo-reset-radar
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    # 跳过由机器人自己提交 state.json 引发的触发，防止循环
+    if: github.event_name != 'push' || github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 运行检测
+        id: check
+        env:
+          # 推送渠道：配哪个用哪个，可以只填一个，也可以多个同时开作备份
+          # 国内推荐 SERVERCHAN_KEY 或 PUSHPLUS_TOKEN（微信）；iOS 用 BARK_KEY
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          TZ: Asia/Shanghai
+        run: |
+          set +e
+          python tibo_reset_watch.py
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          # 1 = 命中（正常），0 = 无新推文，2 = 抓取失败，3 = 脚本异常
+          if [ "$code" -le 1 ]; then exit 0; else exit "$code"; fi
+
+      - name: 回写去重状态
+        if: always()
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add state.json watch.log 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "状态无变化，跳过提交"
+          else
+            git commit -m "chore: update radar state [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
