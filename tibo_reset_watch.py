@@ -447,9 +447,10 @@ def main():
     args = ap.parse_args()
 
     if args.test_notify:
-        alert({"id": "test", "title": "测试", "body": "这是一条来自 Tibo Reset Radar 的测试通知，收到说明推送通道正常。",
-               "link": "https://x.com/%s" % HANDLE, "pub": ""}, test=True)
-        return 0
+        ok = alert({"id": "test", "title": "测试", "body": "这是一条来自 Tibo Reset Radar 的测试通知，收到说明推送通道正常。",
+                    "link": "https://x.com/%s" % HANDLE, "pub": ""}, test=True)
+        # 4 = 至少一个渠道推送失败。云端测试模式下据此让 workflow 显示红色，避免被绿色勾骗过。
+        return 0 if ok else 4
 
     if args.reset and os.path.exists(STATE_FILE):
         os.remove(STATE_FILE)

@@ -64,9 +64,12 @@ jobs:
           if [ "${{ inputs.test_notify }}" = "true" ]; then
             echo "== 测试通知模式：只发一条测试消息 =="
             python tibo_reset_watch.py --test-notify
-          else
-            python tibo_reset_watch.py
+            code=$?
+            echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+            # 测试模式按真实结果决定红/绿：有渠道失败就标红，一眼可见
+            exit "$code"
           fi
+          python tibo_reset_watch.py
           code=$?
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           # 1 = 命中（正常），0 = 无新推文，2 = 抓取失败，3 = 脚本异常
