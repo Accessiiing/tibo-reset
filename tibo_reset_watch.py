@@ -68,12 +68,14 @@ ENABLE_NTFY = _env("ENABLE_NTFY", "1") != "0"
 NTFY_SERVER = _env("NTFY_SERVER", "https://ntfy.sh")
 NTFY_TOPIC = _env("NTFY_TOPIC", "tibo-reset-demo")
 
-# 渠道 2：Server酱 Turbo —— 微信服务号推送，国内稳定推荐
-#   拿到 SendKey：https://sct.ftqq.com/ 微信扫码登录即可
+# 渠道 2：Server酱 Turbo —— 微信服务号推送，免实名，国内首选
+#   拿到 SendKey：https://sct.ftqq.com/ 微信扫码登录，进 sendkey 页面复制即可
+#   免费额度：每天 5 条（对本场景够用，多数日子 Tibo 一条都不发）
 SERVERCHAN_KEY = _env("SERVERCHAN_KEY", "")
 
-# 渠道 3：PushPlus —— 微信公众号推送，国内稳定推荐（Server酱 的替代）
-#   拿到 token：https://www.pushplus.plus/ 微信扫码登录
+# 渠道 3：PushPlus —— 微信公众号推送
+#   ⚠️ 2024-08 起 PushPlus 强制要求实名，且实名需支付 1 元认证费。
+#   不想实名就改用上面的 Server酱，效果一样但门槛低得多。
 PUSHPLUS_TOKEN = _env("PUSHPLUS_TOKEN", "")
 
 # 渠道 4：Bark —— iOS 专用，推送及时
@@ -293,14 +295,39 @@ def _post_json(url, payload, headers=None):
 
 
 def notify_serverchan(title, body, link):
-    """Server酱 Turbo：微信服务号推送"""
+    """Server酱 Turbo / Server酱³：微信服务号推送。
+
+    两个必须处理的坑：
+    1. Server酱³ 的 SendKey 以 sctp 开头时，域名不同（需从中取出 uid）。
+    2. 额度用完、SendKey 错误时 HTTP 仍返回 200，真实结果藏在 JSON 的 code 里。
+       不检查就会再次出现"日志显示成功、实际没收到"。
+    """
     try:
+        key = SERVERCHAN_KEY
+        if key.startswith("sctp"):
+            m = re.match(r"sctp(\d+)t", key)
+            if not m:
+                return False, "SendKey 格式异常（sctp 开头但取不到 uid）"
+            url = "https://%s.push.ft07.com/send/%s.send" % (m.group(1), key)
+        else:
+            url = "https://sctapi.ftqq.com/%s.send" % key
+
         desp = body + ("\n\n[打开原推文](%s)" % link if link else "")
-        data = urllib.parse.urlencode({"title": title[:32], "desp": desp}).encode("utf-8")
-        url = "https://sctapi.ftqq.com/%s.send" % SERVERCHAN_KEY
+        # title 不能包含换行符
+        clean_title = re.sub(r"\s+", " ", title).strip()[:32]
+        data = urllib.parse.urlencode({"title": clean_title, "desp": desp}).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
         with urllib.request.urlopen(req, timeout=NETWORK_TIMEOUT) as r:
-            r.read()
+            raw = r.read().decode("utf-8", "ignore")
+
+        try:
+            resp = json.loads(raw)
+        except ValueError:
+            return False, "返回非 JSON: %s" % raw[:80]
+        if isinstance(resp, dict) and resp.get("code") != 0:
+            msg = resp.get("message") or raw[:80]
+            hint = "（免费额度每天 5 条，可能已用尽）" if "额度" in str(msg) or "quota" in str(msg).lower() else ""
+            return False, "失败: %s%s" % (msg, hint)
         return True, "已推送"
     except Exception as e:
         return False, "失败: %s" % e
