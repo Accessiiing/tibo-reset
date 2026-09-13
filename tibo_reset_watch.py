@@ -488,7 +488,11 @@ def main():
     if first_run:
         state = {"seen": [], "fail_streak": 0, "last_success": None, "created": time.time()}
 
-    seen = set(state.get("seen", []))
+    # seen 必须保持「从旧到新」的顺序，截断时才丢得掉真正最旧的记录。
+    # 曾经这里用 set 去重导致顺序被破坏：list(set)[-N:] 截掉的是随机若干个，
+    # 一旦把仍在 feed 里的 ID 丢掉，下次就会把老推文当成新的重复推送。
+    seen_order = list(state.get("seen", []))
+    seen = set(seen_order)
 
     # 依次尝试各个源，取第一个成功的
     items = None
@@ -552,8 +556,9 @@ def main():
 
     # 更新已处理集合（命中和未命中的都记，避免下次重复判断）
     for it in new_items:
+        seen_order.append(it["id"])
         seen.add(it["id"])
-    state["seen"] = list(seen)[-MAX_SEEN:]
+    state["seen"] = seen_order[-MAX_SEEN:]
     save_state(state)
 
     if hits:
