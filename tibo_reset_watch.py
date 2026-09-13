@@ -53,7 +53,14 @@ MATCH_IN_QUOTED = False        # True = 连他引用/转推的内容也算；Fal
 # ----------------------------------------------------------------------------
 
 def _env(name, default=""):
-    return os.environ.get(name, default)
+    """读取环境变量，空值一律回退到默认值。
+
+    这一步不能省：GitHub Actions 会把「未设置」的 Secret 注入成空字符串环境变量，
+    若照单全收，SMTP_HOST / NTFY_SERVER / BARK_SERVER 会变成空字符串，
+    导致渠道启用条件判定为假而静默失效（脚本照常退出 0，不报错，极难察觉）。
+    """
+    v = os.environ.get(name)
+    return v if v else default
 
 # 渠道 1：ntfy —— 全球通用、免费免注册。
 #   注意：Android 端依赖 Google FCM，国内 ROM 大概率收不到；iOS 走 APNs 相对可靠。
