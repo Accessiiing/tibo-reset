@@ -22,8 +22,11 @@ permissions:
   contents: write         # 需要把去重状态写回仓库
 
 concurrency:
+  # 本任务是幂等的（每次都看最新时间线，落后的运行没有价值），
+  # 所以新触发应直接取消排队中的旧任务，避免高峰期无限堆积。
+  # 即使真的被跳过也不会漏检：feed 始终保留 90 条，去重按 ID，下次运行会补齐。
   group: tibo-reset-radar
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   watch:
