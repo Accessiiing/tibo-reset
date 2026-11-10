@@ -40,7 +40,22 @@ from datetime import datetime, timezone
 # ----------------------------------------------------------------------------
 
 RSS_SOURCES = [
-    "https://fxtwitter.com/thsottiaux/feed.xml",
+    # 按顺序尝试，第一个抓成功的就是本次使用的源，后面的自动当备用。
+    #
+    # 为什么不是 fxtwitter / nitter / rsshub：
+    #   - fxtwitter 的 /<user>/feed.xml 端点已下线，稳定返回 404（2026-11 确认）；
+    #   - nitter 系公共镜像基本全挂；
+    #   - RSSHub 公共实例抓推文必须配 X 官方 API Token，公益实例一律 "Twitter API is not configured"。
+    # 所以改成抓「把官方重置公告转成 feed」的第三方追踪站，它们长期稳定且带推文原始链接。
+    {
+        "url": "https://didreset.com/feed.xml",
+        # 这个源同时收录 Codex / Claude / Grok，只要 Codex 的，否则会推一堆 Claude 和 Grok 公告
+        "include": r"\bcodex\b",
+    },
+    {
+        "url": "https://tiboreset.com/feed.xml",
+        "include": "",          # 备用源：专盯 Tibo 的重置日志
+    },
 ]
 
 HANDLE = "thsottiaux"          # 要监控的 X 账号
@@ -159,21 +174,68 @@ def strip_html(text):
 
 
 def extract_tweet_id(link):
-    m = re.search(r"/status/(\d+)", link or "")
+    """从各种形态的条目里抠出推文 ID。
+
+    追踪站的写法不统一：x.com 是 /status/<id>，didreset 是 #event-<id>，
+    tiboreset 是 /r/<id>。这三种里的数字都是同一条推文的 ID，
+    统一抠出来才能保证「换源后同一条推文不会被重复推送」。
+    """
+    m = re.search(r"(?:/status/|#event-|/r/)(\d{8,})", link or "")
     return m.group(1) if m else None
 
 
-def parse_feed(raw):
-    root = ET.fromstring(raw)
-    items = []
-    for it in root.iter("item"):
-        def field(tag):
-            el = it.find(tag)
-            return (el.text or "").strip() if el is not None and el.text else ""
+def extract_tweet_url(text):
+    m = re.search(r"https?://(?:www\.)?(?:x|twitter)\.com/[A-Za-z0-9_]+/status/\d{8,}", text or "")
+    return m.group(0) if m else None
 
-        link = field("link")
-        title = strip_html(field("title"))
-        desc_raw = field("description")
+
+def _atom_child(el, name):
+    """Atom 里取子节点文本，忽略命名空间前缀。"""
+    for child in el:
+        if child.tag == name or child.tag.endswith("}" + name):
+            return (child.text or "").strip()
+    return ""
+
+
+def parse_feed(raw, source=None):
+    """解析 feed，同时兼容 RSS 2.0(<item>) 和 Atom(<entry>)。"""
+    root = ET.fromstring(raw)
+    nodes = list(root.iter("item"))
+    is_atom = False
+    if not nodes:
+        nodes = [e for e in root.iter() if e.tag.endswith("entry")]
+        is_atom = True
+
+    include = (source or {}).get("include") or ""
+    items = []
+    for it in nodes:
+        if is_atom:
+            link, cats = "", ""
+            for child in it:
+                tag = child.tag.split("}")[-1]
+                if tag == "link":
+                    if child.get("rel") in (None, "alternate") and child.get("href"):
+                        link = child.get("href")
+                    elif child.get("rel") == "alternate" and child.get("href"):
+                        link = child.get("href")
+                elif tag == "category":
+                    cats += " " + (child.get("term") or "")
+            title = strip_html(_atom_child(it, "title"))
+            desc_raw = _atom_child(it, "summary") or _atom_child(it, "content")
+            pub = _atom_child(it, "published") or _atom_child(it, "updated")
+        else:
+            def field(tag):
+                el = it.find(tag)
+                return (el.text or "").strip() if el is not None and el.text else ""
+            link = field("link") or field("guid")
+            title = strip_html(field("title"))
+            desc_raw = field("description")
+            pub = field("pubDate")
+            cats = " ".join((c.text or "") for c in it.findall("category"))
+
+        # 按源指定的规则过滤（例如 didreset 只看 Codex，滤掉 Claude / Grok）
+        if include and not re.search(include, "%s %s %s" % (title, desc_raw, cats), re.I):
+            continue
 
         # 正文优先：只取被引用内容(blockquote)之前的部分，避免转推他人内容造成误报
         if MATCH_IN_QUOTED:
@@ -181,16 +243,22 @@ def parse_feed(raw):
         else:
             body_src = desc_raw.split("<blockquote>")[0]
         body = strip_html(body_src)
+        # 追踪站会在正文尾巴拼一句 "Original post: https://..."，推送里已经有链接了，去掉更清爽
+        body = re.sub(r"\s*Original post:\s*\S+\s*$", "", body).strip()
 
-        tid = extract_tweet_id(link) or link
+        tid = extract_tweet_id(link) or extract_tweet_id(desc_raw) or link
         if not tid:
             continue
+
+        # 推送里的「打开原推文」优先指向 x.com 原始推文，指向追踪站没有意义
+        target = extract_tweet_url(desc_raw) or (link if "/status/" in (link or "") else "")
+
         items.append({
             "id": tid,
             "title": title,
             "body": body or title,
-            "link": link,
-            "pub": field("pubDate"),
+            "link": target or link,
+            "pub": pub,
         })
     return items
 
@@ -494,13 +562,17 @@ def main():
     seen_order = list(state.get("seen", []))
     seen = set(seen_order)
 
-    # 依次尝试各个源，取第一个成功的
+    # 依次尝试各个源，取第一个成功的（后面的当备用）
     items = None
     last_err = ""
-    for url in RSS_SOURCES:
+    for src in RSS_SOURCES:
+        src = src if isinstance(src, dict) else {"url": src}
+        url = src["url"]
         try:
             raw = fetch(url)
-            items = parse_feed(raw)
+            items = parse_feed(raw, src)
+            if not items:
+                raise ValueError("feed 解析后 0 条，源可能改版或过滤过严")
             log("抓取成功: %s (%d 条)" % (url, len(items)))
             last_err = ""
             break

@@ -244,11 +244,27 @@ RSS_SOURCES = [...]         # 数据源，可加备用源
 
 ## 五、数据源说明
 
-主源：`https://fxtwitter.com/thsottiaux/feed.xml`（免费、免登录、延迟低）
+> **2026-11-10 更新：原主源已失效，已整体换源。**
 
-已实测的备用源（rsshub.app / nitter.net / nitter.poast.org / xcancel）**在本机网络环境下均不可达**，  
-所以当前脚本是单源 + 失败告警。如果你换了网络环境，可以把能通的源加进 `RSS_SOURCES`，  
-脚本会按顺序探测，取第一个成功的。
+旧主源 `https://fxtwitter.com/thsottiaux/feed.xml` **已下线**，稳定返回 `404`，
+监控因此连续失败 3 次后触发了「Tibo 监控源异常」告警。
+
+同时确认（从国内网络实测）：
+- `rsshub.app` 及 10 个公共实例的 twitter 路由统一返回 `503 Twitter API is not configured`
+  —— RSSHub 抓推文必须配 X 官方 API Token，公益实例已不提供；
+- `nitter.net` / `nitter.poast.org` / `xcancel.com` / `twiiit.com` 跳转到的镜像全部不可达；
+- `x.com`、`cdn.syndication.twimg.com` 在国内直连下不通。
+
+**当前数据源（按顺序探测，取第一个成功的）：**
+
+| 顺序 | 地址 | 说明 |
+|---|---|---|
+| 主源 | `https://didreset.com/feed.xml` | 官方重置公告聚合，带推文 ID、原文和 x.com 链接；用 `include: codex` 滤掉 Claude / Grok 的公告 |
+| 备用 | `https://tiboreset.com/feed.xml` | 专盯 Tibo 的重置日志（Atom） |
+
+**换源后必须重建一次基线**：因为不同源记录同一条推文用的是不同 ID，
+不重建的话历史重置会被当成新推文一次性刷出来。
+在 Actions 页面手动运行本 workflow 时，勾选 `reset_baseline` 即可（只记录、不推送）。
 
 ---
 
@@ -259,6 +275,7 @@ tibo-reset-radar/
 ├── tibo_reset_watch.py      # 主脚本
 ├── state.json               # 去重状态（自动生成，别手动改）
 ├── watch.log                # 运行日志
-├── github_actions/watch.yml # 云端版本
+├── .github/workflows/watch.yml  # 云端版本
 └── README.md
 ```
+

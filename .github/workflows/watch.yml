@@ -8,10 +8,14 @@ on:
     # UTC 时间，每 10 分钟一次。github actions 的 cron 不保证精确，可能有几分钟延迟。
     - cron: "*/10 * * * *"
   workflow_dispatch:
-    # 手动触发时的开关：勾上 test_notify 就只发一条测试通知，不检查推文、不动状态
+    # 手动触发时的开关
     inputs:
       test_notify:
         description: "只发一条测试通知（验证推送渠道是否通）"
+        type: boolean
+        default: false
+      reset_baseline:
+        description: "重建基线（清空去重状态，只记录当前条目、不推送。换数据源后必须跑一次）"
         type: boolean
         default: false
   push:
@@ -64,6 +68,13 @@ jobs:
           TZ: Asia/Shanghai
         run: |
           set +e
+          if [ "${{ inputs.reset_baseline }}" = "true" ]; then
+            echo "== 重建基线：清空去重状态，只记录当前条目，不推送 =="
+            python tibo_reset_watch.py --reset
+            code=$?
+            echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+            exit "$code"
+          fi
           if [ "${{ inputs.test_notify }}" = "true" ]; then
             echo "== 测试通知模式：只发一条测试消息 =="
             python tibo_reset_watch.py --test-notify
