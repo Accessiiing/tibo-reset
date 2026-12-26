@@ -270,14 +270,21 @@ RSS_SOURCES = [...]         # 数据源，可加备用源
 - `nitter.net` / `nitter.poast.org` / `xcancel.com` / `twiiit.com` 跳转到的镜像全部不可达；
 - `x.com`、`cdn.syndication.twimg.com` 在国内直连下不通。
 
-**当前数据源（按顺序探测，取第一个成功的）：**
+**当前数据源（所有源都抓，按推文 ID 合并去重）：**
 
-| 顺序 | 地址 | 说明 |
+| 地址 | 说明 | 现状（2026-12-26 实测） |
 |---|---|---|
-| 主源 | `https://didreset.com/feed.xml` | 官方重置公告聚合，带推文 ID、原文和 x.com 链接；用 `include: codex` 滤掉 Claude / Grok 的公告 |
-| 备用 | `https://tiboreset.com/feed.xml` | 专盯 Tibo 的重置日志（Atom） |
+| `https://didreset.com/feed.xml` | 官方重置公告聚合，带推文 ID、原文和 x.com 链接；用 `include: codex` 滤掉 Claude / Grok 的公告 | **2026-12-12 起停更**，但仍返回 HTTP 200 + 76 条旧条目 |
+| `https://tiboreset.com/feed.xml` | 专盯 Tibo 的重置日志（Atom） | 在更新 |
 
-**换源后必须重建一次基线**：因为不同源记录同一条推文用的是不同 ID，
+`https://toolsfordevs.app/feed.xml` 也已停服（HTTP 402 `DEPLOYMENT_DISABLED`），不再列入。
+
+**口径在 2026-12-26 改过**：原先是「按顺序探测，取第一个成功的源」，现在改成**全部抓 + 按推文 ID 合并**。
+原因是那次踩到的坑：didreset 停更后依然返回 200，旧逻辑认为源正常，永远轮不到备用源，
+12-19、12-25 两次 reset 就静默漏掉了。现在日志里还会打印每个源的条数和最新条目时间，
+某源最新条目比整体最新早超过 `SOURCE_STALE_HOURS`（默认 24 小时）会打一行「源滞后警告」。
+
+**换源后必须重建一次基线**：不同源记录同一条推文可能用不同 ID，
 不重建的话历史重置会被当成新推文一次性刷出来。
 在 Actions 页面手动运行本 workflow 时，勾选 `reset_baseline` 即可（只记录、不推送）。
 

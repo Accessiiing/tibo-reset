@@ -34,19 +34,25 @@ import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 # ----------------------------------------------------------------------------
 # 配置区：改这里就够了
 # ----------------------------------------------------------------------------
 
 RSS_SOURCES = [
-    # 按顺序尝试，第一个抓成功的就是本次使用的源，后面的自动当备用。
+    # 所有源都会抓，按推文 ID 合并去重（不再是「第一个成功就用谁」）。
     #
-    # 为什么不是 fxtwitter / nitter / rsshub：
-    #   - fxtwitter 的 /<user>/feed.xml 端点已下线，稳定返回 404（2026-11 确认）；
+    # 为什么要改成并集：2026-12-12 起 didreset 的 feed 停更了，但依旧返回 200 + 旧的 76 条。
+    # 旧逻辑「抓取不报错就算源正常」，于是永远读不到新内容，也永远不会轮到备用源，
+    # 12-19 和 12-25 两次 reset 就这样静默漏掉。并集 + 新鲜度检查才防得住「活着但停更」。
+    #
+    # 为什么不是 fxtwitter / nitter / rsshub（2026-11 验证）：
+    #   - fxtwitter 的 /<user>/feed.xml 端点已下线，稳定返回 404；
     #   - nitter 系公共镜像基本全挂；
-    #   - RSSHub 公共实例抓推文必须配 X 官方 API Token，公益实例一律 "Twitter API is not configured"。
-    # 所以改成抓「把官方重置公告转成 feed」的第三方追踪站，它们长期稳定且带推文原始链接。
+    #   - RSSHub 公共实例抓推文必须配 X 官方 API Token，公益实例一律 "Twitter API is not configured"；
+    #   - toolsfordevs.app 也已停服（HTTP 402 DEPLOYMENT_DISABLED，2026-12 确认）。
+    # 所以抓「把官方重置公告转成 feed」的第三方追踪站。
     {
         "url": "https://didreset.com/feed.xml",
         # 这个源同时收录 Codex / Claude / Grok，只要 Codex 的，否则会推一堆 Claude 和 Grok 公告
@@ -54,13 +60,17 @@ RSS_SOURCES = [
     },
     {
         "url": "https://tiboreset.com/feed.xml",
-        "include": "",          # 备用源：专盯 Tibo 的重置日志
+        "include": "",          # 专盯 Tibo 的重置日志；目前是唯一还在更新的
     },
 ]
 
 HANDLE = "thsottiaux"          # 要监控的 X 账号
 KEYWORD = "reset"              # 检测词（不区分大小写，子串匹配）
 MATCH_IN_QUOTED = False        # True = 连他引用/转推的内容也算；False = 只看他自己写的正文
+
+# 某个源的最新条目比「所有源里最新的那条」早超过这么多小时，就在日志里报警
+# （只写日志 + 控制台，不推送：方糖免费额度一天只有 5 条，要留给 reset 本身）
+SOURCE_STALE_HOURS = 24
 
 # ----------------------------------------------------------------------------
 # 推送渠道：填了哪个就用哪个，可以同时开多个（互为备份）
@@ -252,6 +262,10 @@ def parse_feed(raw, source=None):
 
         # 推送里的「打开原推文」优先指向 x.com 原始推文，指向追踪站没有意义
         target = extract_tweet_url(desc_raw) or (link if "/status/" in (link or "") else "")
+        # tiboreset 的正文只带 t.co 短链、条目链接是 tiboreset.com/r/<id>，
+        # 但那个 <id> 就是推文 ID，可以直接拼回 x.com 原推地址
+        if not target and tid.isdigit():
+            target = "https://x.com/%s/status/%s" % (HANDLE, tid)
 
         items.append({
             "id": tid,
@@ -266,6 +280,78 @@ def parse_feed(raw, source=None):
 def matches(item):
     hay = ("%s %s" % (item["title"], item["body"])).lower()
     return KEYWORD.lower() in hay
+
+
+def parse_pub(text):
+    """把 pubDate(RFC 822) / published(ISO 8601) 统一解析成 UTC datetime；解析不了返回 None。"""
+    s = (text or "").strip()
+    if not s:
+        return None
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def collect():
+    """所有源都抓，按推文 ID 合并去重。
+
+    返回 (合并后的条目列表, 各源状态列表)。单个源挂了不影响其它源；
+    只有全部源都失败时调用方才算「抓取失败」。
+    """
+    merged = {}
+    status = []
+    for src in RSS_SOURCES:
+        src = src if isinstance(src, dict) else {"url": src}
+        url = src["url"]
+        try:
+            raw = fetch(url)
+            got = parse_feed(raw, src)
+            if not got:
+                raise ValueError("feed 解析后 0 条，源可能改版或过滤过严")
+        except Exception as e:
+            log("抓取失败: %s -> %s" % (url, e))
+            status.append({"url": url, "ok": False, "err": str(e), "n": 0, "newest": None})
+            continue
+
+        times = [t for t in (parse_pub(it["pub"]) for it in got) if t]
+        newest = max(times) if times else None
+        status.append({"url": url, "ok": True, "err": "", "n": len(got), "newest": newest})
+        log("抓取成功: %s (%d 条)" % (url, len(got)))
+        for it in got:
+            # setdefault：RSS_SOURCES 里排前面的源正文更干净（didreset 剥掉了 Original post），优先用它
+            merged.setdefault(it["id"], it)
+    return list(merged.values()), status
+
+
+def report_sources(sources):
+    """打印各源条数与最新时间；某个源明显落后于整体最新就在日志里报警。
+
+    这一条正是 2026-12 那次漏推能提前暴露的地方：didreset 停更后仍返回 200，
+    只有比较「最新条目时间」才看得出它已经不更新了。
+    """
+    known = [s["newest"] for s in sources if s["ok"] and s["newest"]]
+    freshest = max(known) if known else None
+    for s in sources:
+        if not s["ok"]:
+            continue
+        newest = s["newest"]
+        desc = newest.strftime("%m-%d %H:%M UTC") if newest else "未知"
+        note = ""
+        if freshest and newest:
+            lag_h = (freshest - newest).total_seconds() / 3600.0
+            if lag_h > SOURCE_STALE_HOURS:
+                note = "  <-- 滞后 %.0f 小时" % lag_h
+                log("源滞后警告: %s 最新条目停在 %s，比整体最新早 %.1f 小时，疑似停更；已由其他源兜底"
+                    % (s["url"], desc, lag_h))
+        log("源状态: %s -> %d 条，最新 %s%s" % (s["url"], s["n"], desc, note))
 
 
 # ----------------------------------------------------------------------------
@@ -562,33 +648,21 @@ def main():
     seen_order = list(state.get("seen", []))
     seen = set(seen_order)
 
-    # 依次尝试各个源，取第一个成功的（后面的当备用）
-    items = None
-    last_err = ""
-    for src in RSS_SOURCES:
-        src = src if isinstance(src, dict) else {"url": src}
-        url = src["url"]
-        try:
-            raw = fetch(url)
-            items = parse_feed(raw, src)
-            if not items:
-                raise ValueError("feed 解析后 0 条，源可能改版或过滤过严")
-            log("抓取成功: %s (%d 条)" % (url, len(items)))
-            last_err = ""
-            break
-        except Exception as e:
-            last_err = "%s -> %s" % (url, e)
-            log("抓取失败: %s" % last_err)
+    # 所有源都抓、按推文 ID 合并（见 RSS_SOURCES 上方注释）
+    items, sources = collect()
+    ok_sources = [s for s in sources if s["ok"]]
 
-    if items is None:
+    if not ok_sources:
         state["fail_streak"] = state.get("fail_streak", 0) + 1
-        log("全部源失败 (连续 %d 次): %s" % (state["fail_streak"], last_err))
+        log("全部源失败 (连续 %d 次)" % state["fail_streak"])
         if not args.dry_run:
             save_state(state)
             if state["fail_streak"] >= FAIL_THRESHOLD:
                 alert(source_down=True)
         print("RESULT:FETCH_FAILED streak=%d" % state["fail_streak"])
         return 2
+
+    report_sources(sources)
 
     state["fail_streak"] = 0
     state["last_success"] = datetime.now(timezone.utc).isoformat()
