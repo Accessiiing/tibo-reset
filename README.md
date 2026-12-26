@@ -69,7 +69,7 @@ SMTP_USER = "xxx@qq.com"
 SMTP_PASS = "授权码"        # 注意是 SMTP 授权码，不是邮箱登录密码
 MAIL_TO   = "xxx@qq.com"
 
-NTFY_TOPIC = "tibo-reset-demo"   # 默认已启用，手机装 ntfy 订阅同名 topic
+NTFY_TOPIC = ""            # 留空即不启用；填一个自己生成的随机串才开启 ntfy（公开服务器别用可猜的名字）
 ```
 
 配好后验证：
@@ -80,7 +80,9 @@ python tibo_reset_watch.py --test-notify
 
 输出会逐行列明每个渠道是否成功，例如 `推送完成：2/2 个渠道成功`。
 
-> ntfy 的 topic 名相当于密码，公共服务器上别用 `tibo-reset` 这种容易撞的名字。
+> ntfy 的 topic 名相当于密码，公共服务器上谁都能往已知 topic 发消息。
+> 因此仓库里不设默认 topic，实际使用时在 GitHub Secrets 里配一个随机串（如 `ntfy-<随机字符>`），
+> 手机 ntfy App 订阅同一个 topic 即可。
 
 ### QQ 邮箱 SMTP：怎么拿那一串授权码
 
@@ -153,8 +155,8 @@ setx SMTP_PASS "你的16位授权码"
 以管理员身份在 PowerShell 里执行（路径按实际调整）：
 
 ```powershell
-$py   = "C:\Users\user\.workbuddy\binaries\python\versions\3.13.12\python.exe"
-$dir  = "C:\Users\user\tibo-reset-radar"
+$py   = "C:\path\to\python.exe"
+$dir  = "C:\path\to\tibo-reset-radar"
 $task = "TiboResetRadar"
 
 $action  = New-ScheduledTaskAction -Execute $py -Argument "tibo_reset_watch.py" -WorkingDirectory $dir
@@ -166,24 +168,13 @@ Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settin
 
 删除：`Unregister-ScheduledTask -TaskName TiboResetRadar -Confirm:$false`
 
-### B. GitHub Actions（云端 24/7，高发时段 15 分钟一次）★ 唯一能在关机时工作的方案
+### B. GitHub Actions（云端 24/7，每 10 分钟一次）★ 唯一能在关机时工作的方案
 
 检测完全在云端跑，推送直达手机，电脑关不关机无所谓。
 
-> **运行频率是怎么定的**（别随手改成 `*/10`）
->
-> 私有仓库的 Actions 按整分钟计费，一次运行算 1 分钟，免费额度 2000 分钟/月。
-> `*/10` 折算下来是 4320 分钟/月，会超额度；而且实测配置成 `*/10` 时 GitHub 把高频 cron
-> 大幅稀释了——6.3 天只跑 27 次，真实间隔中位 **5.9 小时**、最长 **10.4 小时**。
-> 堆频率换不来速度，所以现在按 Tibo 的发推规律分配额度：
->
-> | 时段（UTC） | 时段（北京） | 频率 | 次数/天 | 说明 |
-> |---|---|---|---|---|
-> | 23:00–06:59 | 07:00–14:59 | 每 15 分钟 | 32 | 高发窗口，历史重置推文的 55% 落在这里 |
-> | 07:00–22:59 | 15:00–次日 06:59 | 每小时 | 16 | 冷时段，靠 feed 补检也能兜住 |
->
-> 合计 48 次/天 ≈ 1440 分钟/月，约占免费额度的 72%。
-> 想做到 10 分钟级只有两条路：仓库转公开（公开仓库的 Actions 分钟数不计量），或在本地放一个触发器。
+> **运行频率**：本仓库已转为公开仓库，公开仓库的 Actions 分钟数不计费、无 2000 分钟/月限制，
+> 所以全时段统一按 `*/10` 每 10 分钟跑一次（GitHub cron 最细粒度是 5 分钟）。
+> 仍可能被官方调度队列延迟，但不再受私有仓库额度和频率稀释的限制。
 
 `repo/` 目录已经是**可直接上传的完整仓库结构**：
 
@@ -197,7 +188,7 @@ repo/
 
 步骤：
 
-1. GitHub 新建 **私有**仓库（选 Private：`state.json` 与推送密钥都敏感）
+1. GitHub 新建仓库（本仓库为**公开**仓库；推送密钥只放 Secrets，不写进任何文件）
 2. 把 `repo/` 里的文件按原结构全部上传
 3. `Settings → Secrets and variables → Actions → New repository secret`。
 

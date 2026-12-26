@@ -89,9 +89,11 @@ def _env(name, default=""):
 
 # 渠道 1：ntfy —— 全球通用、免费免注册。
 #   注意：Android 端依赖 Google FCM，国内 ROM 大概率收不到；iOS 走 APNs 相对可靠。
+#   公开仓库不能硬编码 topic：ntfy.sh 是公共服务器，谁都能往已知 topic 发消息。
+#   所以默认不启用，必须在 Secrets / 环境变量里显式给 NTFY_TOPIC（随机串）才开。
 ENABLE_NTFY = _env("ENABLE_NTFY", "1") != "0"
 NTFY_SERVER = _env("NTFY_SERVER", "https://ntfy.sh")
-NTFY_TOPIC = _env("NTFY_TOPIC", "tibo-reset-demo")
+NTFY_TOPIC = _env("NTFY_TOPIC", "")
 
 # 渠道 2：Server酱 Turbo —— 微信服务号推送，免实名，国内首选
 #   拿到 SendKey：https://sct.ftqq.com/ 微信扫码登录，进 sendkey 页面复制即可
